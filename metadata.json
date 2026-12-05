@@ -1,0 +1,6 @@
+{
+  "name": "Tabunganku",
+  "description": "Aplikasi pencatatan keuangan pribadi dan target tabungan modern, offline dan tanpa login.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
