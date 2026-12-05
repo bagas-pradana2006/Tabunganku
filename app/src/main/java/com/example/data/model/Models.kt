@@ -1,7 +1,12 @@
 package com.example.data.model
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
+
+/** Posisi uang yang dialokasikan ke target (lihat GoalAllocationEntity.source). */
+const val SOURCE_DAILY = "DAILY"
+const val SOURCE_SAVINGS = "SAVINGS"
 
 enum class TransactionType(val labelIndo: String) {
     INCOME("Pemasukan"),
@@ -71,6 +76,33 @@ data class SavingsGoalEntity(
     val totalAmountPaid: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Catatan alokasi dana ke target tabungan (sumber kebenaran progres target).
+ * Progres target = jumlah semua `amount` milik target itu; `SavingsGoalEntity.currentAmount`
+ * hanya cache yang selalu dihitung ulang dari tabel ini.
+ *
+ * source      : di saldo mana uang yang ditandai itu berada — "DAILY" atau "SAVINGS".
+ * amount      : positif = menambah progres, negatif = mengurangi (mis. Ambil Tabungan).
+ * transactionId: terisi jika alokasi lahir dari transaksi Menabung/Ambil Tabungan;
+ *               alokasi ikut terhapus/berubah bersama transaksinya.
+ */
+@Entity(
+    tableName = "goal_allocations",
+    indices = [Index(value = ["goalId"]), Index(value = ["transactionId"])]
+)
+data class GoalAllocationEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val goalId: Long,
+    val amount: Long,
+    val source: String,
+    val transactionId: Long? = null,
+    val date: String, // YYYY-MM-DD
+    val time: String = "",
+    val note: String = "",
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "categories")

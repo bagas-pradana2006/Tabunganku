@@ -1,5 +1,7 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
+import com.example.data.ledger.LedgerCalculator
 import com.example.data.local.*
 import com.example.data.model.*
 import kotlinx.coroutines.flow.Flow
@@ -19,9 +21,18 @@ class FinanceRepository(
     private val savingsGoalDao: SavingsGoalDao,
     private val categoryDao: CategoryDao,
     private val budgetDao: BudgetDao,
-    private val preferencesManager: PreferencesManager
+    private val preferencesManager: PreferencesManager,
+    private val goalAllocationDao: GoalAllocationDao,
+    private val database: AppDatabase
 ) {
+    /** Menjalankan beberapa operasi database sebagai satu kesatuan: semua berhasil atau tidak sama sekali. */
+    private suspend fun <R> atomic(block: suspend () -> R): R = database.withTransaction { block() }
+
     val allTransactions: Flow<List<TransactionEntity>> = transactionDao.getAllTransactionsFlow()
+    val allAllocations: Flow<List<GoalAllocationEntity>> = goalAllocationDao.getAllAllocationsFlow()
+
+    fun getAllocationsForGoal(goalId: Long): Flow<List<GoalAllocationEntity>> =
+        goalAllocationDao.getAllocationsForGoalFlow(goalId)
     val allGoals: Flow<List<SavingsGoalEntity>> = savingsGoalDao.getAllGoalsFlow()
     val activeGoals: Flow<List<SavingsGoalEntity>> = savingsGoalDao.getActiveGoalsFlow()
     val allCategories: Flow<List<CategoryEntity>> = categoryDao.getAllCategoriesFlow()
@@ -35,58 +46,25 @@ class FinanceRepository(
     val balanceState: Flow<BalanceState> = combine(
         allTransactions,
         activeGoals,
+        allAllocations,
         preferencesManager.initialDailyBalanceFlow,
         preferencesManager.initialSavingsBalanceFlow
-    ) { transactions, goals, initialDaily, initialSavings ->
-        var incomeDailySum = 0L
-        var incomeSavingsSum = 0L
-        var expenseDailySum = 0L
-        var expenseSavingsSum = 0L
-        var saveSum = 0L
-        var withdrawSum = 0L
-
-        for (tx in transactions) {
-            when (tx.type) {
-                TransactionType.INCOME -> {
-                    if (tx.dailyAmount > 0 || tx.savingsAmount > 0) {
-                        incomeDailySum += tx.dailyAmount
-                        incomeSavingsSum += tx.savingsAmount
-                    } else {
-                        incomeDailySum += tx.amount
-                    }
-                }
-                TransactionType.EXPENSE -> {
-                    if (tx.dailyAmount > 0 || tx.savingsAmount > 0) {
-                        expenseDailySum += tx.dailyAmount
-                        expenseSavingsSum += tx.savingsAmount
-                    } else {
-                        expenseDailySum += tx.amount
-                    }
-                }
-                TransactionType.SAVE -> {
-                    saveSum += tx.amount
-                }
-                TransactionType.WITHDRAW -> {
-                    withdrawSum += tx.amount
-                }
-                TransactionType.PURCHASE -> {
-                    if (tx.dailyAmount > 0 || tx.savingsAmount > 0) {
-                        expenseDailySum += tx.dailyAmount
-                        expenseSavingsSum += tx.savingsAmount
-                    } else {
-                        expenseDailySum += tx.amount
-                    }
-                }
-            }
-        }
-
-        val daily = initialDaily + incomeDailySum - expenseDailySum - saveSum + withdrawSum
-        val savings = initialSavings + incomeSavingsSum - expenseSavingsSum + saveSum - withdrawSum
-        val total = daily + savings
+    ) { transactions, goals, allocations, initialDaily, initialSavings ->
+        val balances = LedgerCalculator.computeBalances(transactions, initialDaily, initialSavings)
+        val daily = balances.daily
+        val savings = balances.savings
+        val total = balances.total
 
         val nonPurchasedGoals = goals.filter { !it.isPurchased }
+        val openGoalIds = nonPurchasedGoals.map { it.id }.toSet()
         val allocated = nonPurchasedGoals.sumOf { it.currentAmount }
-        val unallocated = (savings - allocated).coerceAtLeast(0L)
+        // Hanya dana target yang posisinya di Saldo Tabungan yang mengurangi "tabungan bebas".
+        // Dana target yang masih di Saldo Sehari-hari tidak boleh ikut dikurangkan dari tabungan.
+        val allocatedFromSavings = allocations
+            .filter { it.goalId in openGoalIds && it.source == SOURCE_SAVINGS }
+            .sumOf { it.amount }
+            .coerceAtLeast(0L)
+        val unallocated = (savings - allocatedFromSavings).coerceAtLeast(0L)
 
         BalanceState(
             dailyBalance = daily,
@@ -124,83 +102,131 @@ class FinanceRepository(
         budgetDao.deleteBudget(yearMonth)
     }
 
-    suspend fun addTransaction(transaction: TransactionEntity): Long {
-        val txId = transactionDao.insertTransaction(transaction)
-        
-        // Update linked savings goal if applicable
-        if (transaction.savingsGoalId != null && transaction.savingsGoalId > 0) {
-            val goal = savingsGoalDao.getGoalById(transaction.savingsGoalId)
-            if (goal != null) {
-                val newAmount = when (transaction.type) {
-                    TransactionType.SAVE -> goal.currentAmount + transaction.amount
-                    TransactionType.WITHDRAW -> (goal.currentAmount - transaction.amount).coerceAtLeast(0L)
-                    else -> goal.currentAmount
-                }
-                savingsGoalDao.updateGoal(goal.copy(currentAmount = newAmount, updatedAt = System.currentTimeMillis()))
-            }
+    // ---------------------------------------------------------------------------------------
+    // Transaksi
+    // ---------------------------------------------------------------------------------------
+
+    /** Isi categoryId dari tabel kategori (cocok nama + jenis) jika belum ada. */
+    private suspend fun withCategoryId(tx: TransactionEntity): TransactionEntity {
+        if (tx.categoryId != null) return tx
+        val isExpense = when (tx.type) {
+            TransactionType.EXPENSE -> true
+            TransactionType.INCOME -> false
+            else -> return tx
         }
-        return txId
+        val category = categoryDao.findByName(tx.categoryName, isExpense) ?: return tx
+        return tx.copy(categoryId = category.id)
     }
 
-    suspend fun updateTransaction(newTx: TransactionEntity, oldTx: TransactionEntity) {
-        // Revert old goal impact
-        if (oldTx.savingsGoalId != null && oldTx.savingsGoalId > 0) {
-            val oldGoal = savingsGoalDao.getGoalById(oldTx.savingsGoalId)
-            if (oldGoal != null) {
-                val revertedAmount = when (oldTx.type) {
-                    TransactionType.SAVE -> (oldGoal.currentAmount - oldTx.amount).coerceAtLeast(0L)
-                    TransactionType.WITHDRAW -> oldGoal.currentAmount + oldTx.amount
-                    else -> oldGoal.currentAmount
-                }
-                savingsGoalDao.updateGoal(oldGoal.copy(currentAmount = revertedAmount, updatedAt = System.currentTimeMillis()))
-            }
-        }
-
-        // Apply new goal impact
-        if (newTx.savingsGoalId != null && newTx.savingsGoalId > 0) {
-            val newGoal = savingsGoalDao.getGoalById(newTx.savingsGoalId)
-            if (newGoal != null) {
-                val updatedAmount = when (newTx.type) {
-                    TransactionType.SAVE -> newGoal.currentAmount + newTx.amount
-                    TransactionType.WITHDRAW -> (newGoal.currentAmount - newTx.amount).coerceAtLeast(0L)
-                    else -> newGoal.currentAmount
-                }
-                savingsGoalDao.updateGoal(newGoal.copy(currentAmount = updatedAmount, updatedAt = System.currentTimeMillis()))
-            }
-        }
-
-        transactionDao.updateTransaction(newTx.copy(updatedAt = System.currentTimeMillis()))
+    /** Hitung ulang cache progres target dari tabel goal_allocations. */
+    private suspend fun recomputeGoal(goalId: Long?) {
+        if (goalId == null || goalId <= 0) return
+        val sum = goalAllocationDao.sumForGoal(goalId)
+        savingsGoalDao.setCurrentAmount(goalId, sum, System.currentTimeMillis())
     }
 
-    suspend fun deleteTransaction(tx: TransactionEntity) {
-        // Revert goal impact
-        if (tx.savingsGoalId != null && tx.savingsGoalId > 0) {
-            val goal = savingsGoalDao.getGoalById(tx.savingsGoalId)
-            if (goal != null) {
-                val revertedAmount = when (tx.type) {
-                    TransactionType.SAVE -> (goal.currentAmount - tx.amount).coerceAtLeast(0L)
-                    TransactionType.WITHDRAW -> goal.currentAmount + tx.amount
-                    else -> goal.currentAmount
-                }
-                savingsGoalDao.updateGoal(goal.copy(currentAmount = revertedAmount, updatedAt = System.currentTimeMillis()))
-            }
+    /** Transaksi Menabung / Ambil Tabungan yang tertaut target menghasilkan satu alokasi bertaut. */
+    private suspend fun createLinkedAllocation(tx: TransactionEntity, txId: Long) {
+        val goalId = tx.savingsGoalId ?: return
+        if (goalId <= 0) return
+        if (savingsGoalDao.getGoalById(goalId) == null) return
+        val signed = when (tx.type) {
+            TransactionType.SAVE -> tx.amount
+            TransactionType.WITHDRAW -> -tx.amount
+            else -> return
         }
+        goalAllocationDao.insertAllocation(
+            GoalAllocationEntity(
+                goalId = goalId,
+                amount = signed,
+                source = SOURCE_SAVINGS,
+                transactionId = txId,
+                date = tx.date,
+                time = tx.time,
+                note = tx.description
+            )
+        )
+    }
+
+    suspend fun addTransaction(transaction: TransactionEntity): Long = atomic {
+        val prepared = withCategoryId(transaction)
+        val txId = transactionDao.insertTransaction(prepared)
+        createLinkedAllocation(prepared, txId)
+        recomputeGoal(prepared.savingsGoalId)
+        txId
+    }
+
+    suspend fun updateTransaction(newTx: TransactionEntity, oldTx: TransactionEntity): Unit = atomic {
+        val prepared = withCategoryId(
+            newTx.copy(
+                id = oldTx.id,
+                createdAt = oldTx.createdAt, // createdAt tidak boleh berubah
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        transactionDao.updateTransaction(prepared)
+        goalAllocationDao.deleteByTransactionId(oldTx.id)
+        createLinkedAllocation(prepared, oldTx.id)
+        recomputeGoal(oldTx.savingsGoalId)
+        if (prepared.savingsGoalId != oldTx.savingsGoalId) recomputeGoal(prepared.savingsGoalId)
+    }
+
+    suspend fun deleteTransaction(tx: TransactionEntity): Unit = atomic {
+        goalAllocationDao.deleteByTransactionId(tx.id)
         transactionDao.deleteTransaction(tx)
+
+        // Menghapus pembelian target: kembalikan target ke status aktif.
+        val goalId = tx.savingsGoalId
+        if (tx.type == TransactionType.PURCHASE && goalId != null) {
+            val goal = savingsGoalDao.getGoalById(goalId)
+            if (goal != null && goal.isPurchased) {
+                savingsGoalDao.updateGoal(
+                    goal.copy(
+                        isPurchased = false,
+                        purchaseDate = null,
+                        purchasePrice = null,
+                        originalTargetPrice = null,
+                        fundedFromSavings = null,
+                        fundedFromDaily = null,
+                        totalAmountPaid = null,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        recomputeGoal(goalId)
     }
 
-    // Savings Goals operations
+    // ---------------------------------------------------------------------------------------
+    // Target tabungan
+    // ---------------------------------------------------------------------------------------
+
     suspend fun addGoal(goal: SavingsGoalEntity): Long {
         return savingsGoalDao.insertGoal(goal)
     }
 
-    suspend fun updateGoal(goal: SavingsGoalEntity) {
-        savingsGoalDao.updateGoal(goal.copy(updatedAt = System.currentTimeMillis()))
+    /** Edit nama/target/tanggal. Progres (currentAmount) selalu dipertahankan dari database. */
+    suspend fun updateGoal(goal: SavingsGoalEntity): Unit = atomic {
+        val stored = savingsGoalDao.getGoalById(goal.id)
+        savingsGoalDao.updateGoal(
+            goal.copy(
+                currentAmount = stored?.currentAmount ?: goal.currentAmount,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
     }
 
-    suspend fun deleteGoal(goal: SavingsGoalEntity) {
+    suspend fun deleteGoal(goal: SavingsGoalEntity): Unit = atomic {
+        goalAllocationDao.deleteByGoalId(goal.id)
         savingsGoalDao.deleteGoal(goal)
     }
 
+    /**
+     * Tambah Dana ke target.
+     * - performRealTransfer = true  : buat transaksi Menabung (Sehari-hari -> Tabungan), alokasi ikut tertaut.
+     * - performRealTransfer = false : hanya menandai uang yang sudah ada di [sourceTag] untuk target ini.
+     *   Saldo tidak berubah, tapi tetap tercatat di riwayat alokasi dan bisa dibatalkan.
+     */
     suspend fun addGoalProgress(
         goalId: Long,
         additionalProgress: Long,
@@ -208,10 +234,8 @@ class FinanceRepository(
         performRealTransfer: Boolean,
         date: String,
         time: String
-    ) {
-        val goal = savingsGoalDao.getGoalById(goalId) ?: return
-        val newProgress = goal.currentAmount + additionalProgress
-        savingsGoalDao.updateGoal(goal.copy(currentAmount = newProgress, updatedAt = System.currentTimeMillis()))
+    ): Unit = atomic {
+        val goal = savingsGoalDao.getGoalById(goalId) ?: return@atomic
 
         if (performRealTransfer) {
             val tx = TransactionEntity(
@@ -225,8 +249,30 @@ class FinanceRepository(
                 savingsGoalId = goal.id,
                 savingsGoalName = goal.name
             )
-            transactionDao.insertTransaction(tx)
+            val txId = transactionDao.insertTransaction(tx)
+            createLinkedAllocation(tx, txId)
+        } else {
+            goalAllocationDao.insertAllocation(
+                GoalAllocationEntity(
+                    goalId = goal.id,
+                    amount = additionalProgress,
+                    source = if (sourceTag == SOURCE_DAILY) SOURCE_DAILY else SOURCE_SAVINGS,
+                    transactionId = null,
+                    date = date,
+                    time = time,
+                    note = "Alokasi dana"
+                )
+            )
         }
+        recomputeGoal(goal.id)
+    }
+
+    /** Batalkan alokasi penanda. Alokasi yang lahir dari transaksi dihapus lewat transaksinya. */
+    suspend fun deleteGoalAllocation(allocation: GoalAllocationEntity): Boolean = atomic {
+        if (allocation.transactionId != null) return@atomic false
+        goalAllocationDao.deleteAllocation(allocation)
+        recomputeGoal(allocation.goalId)
+        true
     }
 
     suspend fun purchaseGoalItem(
@@ -237,13 +283,14 @@ class FinanceRepository(
         date: String,
         time: String,
         notes: String = ""
-    ): Long {
+    ): Long = atomic {
+        val stored = savingsGoalDao.getGoalById(goal.id) ?: goal
         val totalPaid = dailyFunding + savingsFunding
-        val updatedGoal = goal.copy(
+        val updatedGoal = stored.copy(
             isPurchased = true,
             purchaseDate = date,
             purchasePrice = actualPrice,
-            originalTargetPrice = goal.targetAmount,
+            originalTargetPrice = stored.targetAmount,
             fundedFromSavings = savingsFunding,
             fundedFromDaily = dailyFunding,
             totalAmountPaid = totalPaid,
@@ -261,21 +308,24 @@ class FinanceRepository(
             type = TransactionType.PURCHASE,
             amount = actualPrice,
             categoryName = "Pembelian Target",
-            categoryIcon = goal.icon.ifBlank { "🛒" },
-            description = if (notes.isNotBlank()) notes else "Beli Target: ${goal.name} ($fundingTypeStr)",
+            categoryIcon = stored.icon.ifBlank { "🛒" },
+            description = if (notes.isNotBlank()) notes else "Beli Target: ${stored.name} ($fundingTypeStr)",
             date = date,
             time = time,
-            savingsGoalId = goal.id,
-            savingsGoalName = goal.name,
+            savingsGoalId = stored.id,
+            savingsGoalName = stored.name,
             dailyAmount = dailyFunding,
             savingsAmount = savingsFunding,
             isPurchase = true,
             actualPurchasePrice = actualPrice,
             fundingSource = fundingTypeStr
         )
-        return transactionDao.insertTransaction(tx)
+        transactionDao.insertTransaction(tx)
     }
 
+    /**
+     * Catat (atau edit, jika [existing] diisi) pemasukan dengan pembagian Sehari-hari/Tabungan.
+     */
     suspend fun recordIncomeDistribution(
         totalAmount: Long,
         dailyAmount: Long,
@@ -284,7 +334,8 @@ class FinanceRepository(
         providerName: String?,
         description: String,
         date: String,
-        time: String
+        time: String,
+        existing: TransactionEntity? = null
     ): Long {
         val categoryLabel = when (source) {
             IncomeSourceType.IBU -> "Pemasukan Ibu"
@@ -303,19 +354,26 @@ class FinanceRepository(
         }
 
         val tx = TransactionEntity(
+            id = existing?.id ?: 0L,
             type = TransactionType.INCOME,
             amount = totalAmount,
             dailyAmount = dailyAmount,
             savingsAmount = savingsAmount,
             incomeSource = source.name,
-            providerName = providerName?.trim(),
+            providerName = providerName?.trim()?.ifBlank { null },
             categoryName = categoryLabel,
             categoryIcon = categoryIcon,
             description = if (description.isNotBlank()) description.trim() else defaultDesc,
             date = date,
-            time = time
+            time = time,
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
-        return transactionDao.insertTransaction(tx)
+        return if (existing != null) {
+            updateTransaction(tx, existing)
+            existing.id
+        } else {
+            transactionDao.insertTransaction(tx)
+        }
     }
 
     // Categories operations
@@ -330,33 +388,48 @@ class FinanceRepository(
         )
     }
 
-    suspend fun updateCategory(category: CategoryEntity, oldName: String? = null) {
+    private fun txTypeFor(category: CategoryEntity): String =
+        if (category.isExpense) TransactionType.EXPENSE.name else TransactionType.INCOME.name
+
+    /** Ganti nama/ikon kategori; hanya transaksi milik kategori ini (dan jenis yang sama) yang ikut berubah. */
+    suspend fun updateCategory(category: CategoryEntity, oldName: String? = null): Unit = atomic {
         categoryDao.updateCategory(category)
-        if (oldName != null && oldName != category.name) {
-            transactionDao.reassignCategory(oldName, category.name, category.icon)
-        }
+        transactionDao.reassignCategory(
+            oldCategoryId = category.id,
+            oldCategoryName = oldName ?: category.name,
+            txType = txTypeFor(category),
+            newCategoryId = category.id,
+            newCategoryName = category.name,
+            newCategoryIcon = category.icon
+        )
     }
 
-    suspend fun countTransactionsByCategory(categoryName: String): Int {
-        return transactionDao.countTransactionsByCategory(categoryName)
+    suspend fun countTransactionsByCategory(category: CategoryEntity): Int {
+        return transactionDao.countTransactionsByCategory(category.id, category.name, txTypeFor(category))
     }
 
+    /** Hapus kategori; transaksinya dialihkan ke kategori pengganti dengan jenis yang sama. */
     suspend fun deleteCategory(
         category: CategoryEntity,
         reassignToName: String = "Lainnya",
         reassignToIcon: String = "📦"
-    ) {
-        val affected = transactionDao.countTransactionsByCategory(category.name)
-        if (affected > 0) {
-            transactionDao.reassignCategory(category.name, reassignToName, reassignToIcon)
-        }
+    ): Unit = atomic {
+        val target = categoryDao.findByName(reassignToName, category.isExpense)
+        transactionDao.reassignCategory(
+            oldCategoryId = category.id,
+            oldCategoryName = category.name,
+            txType = txTypeFor(category),
+            newCategoryId = target?.id,
+            newCategoryName = target?.name ?: reassignToName,
+            newCategoryIcon = target?.icon ?: reassignToIcon
+        )
         categoryDao.deleteCategory(category)
     }
 
     suspend fun ensureDefaultCategories() {
-        val existing = categoryDao.getAllCategories().map { it.name.lowercase() }.toSet()
+        val existing = categoryDao.getAllCategories().map { it.name.lowercase() to it.isExpense }.toSet()
         val missingDefaults = (AppDatabase.DEFAULT_EXPENSE_CATEGORIES + AppDatabase.DEFAULT_INCOME_CATEGORIES)
-            .filter { it.name.lowercase() !in existing }
+            .filter { (it.name.lowercase() to it.isExpense) !in existing }
         if (missingDefaults.isNotEmpty()) {
             categoryDao.insertCategories(missingDefaults)
         }
@@ -422,74 +495,194 @@ class FinanceRepository(
     }
 
     suspend fun clearAllData() {
-        transactionDao.clearAll()
-        savingsGoalDao.clearAll()
-        categoryDao.clearAll()
-        budgetDao.clearAll()
-        preferencesManager.clearAll()
+        atomic<Unit> {
+            goalAllocationDao.clearAll()
+            transactionDao.clearAll()
+            savingsGoalDao.clearAll()
+            categoryDao.clearAll()
+            budgetDao.clearAll()
 
-        // Re-seed default categories
-        categoryDao.insertCategories(AppDatabase.DEFAULT_EXPENSE_CATEGORIES + AppDatabase.DEFAULT_INCOME_CATEGORIES)
+            // Re-seed default categories
+            categoryDao.insertCategories(AppDatabase.DEFAULT_EXPENSE_CATEGORIES + AppDatabase.DEFAULT_INCOME_CATEGORIES)
+        }
+        preferencesManager.clearAll()
     }
 
     suspend fun getAllTransactionsList(): List<TransactionEntity> = transactionDao.getAllTransactions()
     suspend fun getAllGoalsList(): List<SavingsGoalEntity> = savingsGoalDao.getAllGoals()
     suspend fun getAllCategoriesList(): List<CategoryEntity> = categoryDao.getAllCategories()
     suspend fun getAllBudgetsList(): List<MonthlyBudgetEntity> = budgetDao.getAllBudgets()
+    suspend fun getAllAllocationsList(): List<GoalAllocationEntity> = goalAllocationDao.getAllAllocations()
 
+    /**
+     * Backup lama (sebelum ada goal_allocations): bangun alokasi untuk satu target dengan cara yang sama
+     * seperti MIGRATION_2_3 — transaksi Menabung/Ambil Tabungan bertaut + sisa progres lama.
+     */
+    private suspend fun deriveLegacyAllocations(
+        backupGoal: SavingsGoalEntity,
+        localGoalId: Long,
+        backupTransactions: List<TransactionEntity>,
+        txIdMap: Map<Long, Long>
+    ) {
+        var linkedSum = 0L
+        for (t in backupTransactions) {
+            if (t.savingsGoalId != backupGoal.id) continue
+            val signed = when (t.type) {
+                TransactionType.SAVE -> t.amount
+                TransactionType.WITHDRAW -> -t.amount
+                else -> continue
+            }
+            val localTxId = txIdMap[t.id] ?: continue
+            goalAllocationDao.insertAllocation(
+                GoalAllocationEntity(
+                    goalId = localGoalId,
+                    amount = signed,
+                    source = SOURCE_SAVINGS,
+                    transactionId = localTxId,
+                    date = t.date,
+                    time = t.time,
+                    note = t.description,
+                    createdAt = t.createdAt
+                )
+            )
+            linkedSum += signed
+        }
+        val remainder = backupGoal.currentAmount - linkedSum
+        if (remainder != 0L) {
+            goalAllocationDao.insertAllocation(
+                GoalAllocationEntity(
+                    goalId = localGoalId,
+                    amount = remainder,
+                    source = SOURCE_SAVINGS,
+                    transactionId = null,
+                    date = backupTransactions.minOfOrNull { it.date } ?: java.time.LocalDate.now().toString(),
+                    note = "Progres dari backup lama",
+                    createdAt = backupGoal.createdAt
+                )
+            )
+        }
+    }
+
+    /**
+     * Pulihkan backup.
+     * - replace = true : semua data lokal diganti isi backup (ID dipertahankan).
+     * - replace = false: digabung. Transaksi/target/alokasi yang sudah ada TIDAK diduplikasi,
+     *   dan tautan transaksi -> target dipetakan ke ID lokal yang benar.
+     * [allocations] = null berarti backup dari versi lama (belum punya data alokasi).
+     */
     suspend fun restoreAllData(
         transactions: List<TransactionEntity>,
         goals: List<SavingsGoalEntity>,
         categories: List<CategoryEntity>,
         budgets: List<MonthlyBudgetEntity>,
+        allocations: List<GoalAllocationEntity>?,
         initialDaily: Long,
         initialSavings: Long,
         allowNegative: Boolean,
         replace: Boolean
     ) {
-        if (replace) {
-            transactionDao.clearAll()
-            savingsGoalDao.clearAll()
-            categoryDao.clearAll()
-            budgetDao.clearAll()
+        atomic<Unit> {
+            if (replace) {
+                goalAllocationDao.clearAll()
+                transactionDao.clearAll()
+                savingsGoalDao.clearAll()
+                categoryDao.clearAll()
+                budgetDao.clearAll()
 
+                if (categories.isNotEmpty()) {
+                    categoryDao.insertCategories(categories)
+                } else {
+                    categoryDao.insertCategories(AppDatabase.DEFAULT_EXPENSE_CATEGORIES + AppDatabase.DEFAULT_INCOME_CATEGORIES)
+                }
+
+                for (goal in goals) {
+                    savingsGoalDao.insertGoal(goal)
+                }
+                val txIdMap = mutableMapOf<Long, Long>()
+                for (tx in transactions) {
+                    txIdMap[tx.id] = transactionDao.insertTransaction(withCategoryId(tx))
+                }
+                for (budget in budgets) {
+                    budgetDao.setBudget(budget)
+                }
+
+                if (allocations != null) {
+                    for (a in allocations) goalAllocationDao.insertAllocation(a)
+                } else {
+                    for (goal in goals) deriveLegacyAllocations(goal, goal.id, transactions, txIdMap)
+                }
+                for (goal in goals) recomputeGoal(goal.id)
+            } else {
+                // --- Kategori: tambahkan yang belum ada (nama + jenis), petakan ID lama -> lokal
+                val categoryIdMap = mutableMapOf<Long, Long>()
+                for (c in categories) {
+                    val local = categoryDao.findByName(c.name, c.isExpense)
+                    val localId = local?.id ?: categoryDao.insertCategory(c.copy(id = 0, isDefault = false))
+                    categoryIdMap[c.id] = localId
+                }
+
+                // --- Target: kenali target yang sama lewat nama + waktu dibuat
+                val goalIdMap = mutableMapOf<Long, Long>()
+                val newlyInsertedGoals = mutableListOf<Pair<SavingsGoalEntity, Long>>()
+                for (g in goals) {
+                    val existingId = savingsGoalDao.findIdByNameAndCreatedAt(g.name, g.createdAt)
+                    if (existingId != null) {
+                        goalIdMap[g.id] = existingId
+                    } else {
+                        val newId = savingsGoalDao.insertGoal(g.copy(id = 0))
+                        goalIdMap[g.id] = newId
+                        newlyInsertedGoals += g to newId
+                    }
+                }
+
+                // --- Transaksi: lewati duplikat, petakan target & kategori ke ID lokal
+                val txIdMap = mutableMapOf<Long, Long>()
+                for (t in transactions) {
+                    val dupId = transactionDao.findDuplicateId(
+                        t.type.name, t.amount, t.date, t.time, t.createdAt, t.description
+                    )
+                    if (dupId != null) {
+                        txIdMap[t.id] = dupId
+                        continue
+                    }
+                    val mapped = t.copy(
+                        id = 0,
+                        savingsGoalId = t.savingsGoalId?.let { goalIdMap[it] },
+                        categoryId = t.categoryId?.let { categoryIdMap[it] }
+                    )
+                    txIdMap[t.id] = transactionDao.insertTransaction(withCategoryId(mapped))
+                }
+
+                // --- Alokasi
+                if (allocations != null) {
+                    for (a in allocations) {
+                        val localGoalId = goalIdMap[a.goalId] ?: continue
+                        val localTxId = if (a.transactionId != null) {
+                            txIdMap[a.transactionId] ?: continue
+                        } else null
+                        if (goalAllocationDao.countDuplicates(localGoalId, a.amount, a.createdAt) > 0) continue
+                        goalAllocationDao.insertAllocation(
+                            a.copy(id = 0, goalId = localGoalId, transactionId = localTxId)
+                        )
+                    }
+                } else {
+                    for ((g, localId) in newlyInsertedGoals) {
+                        deriveLegacyAllocations(g, localId, transactions, txIdMap)
+                    }
+                }
+
+                for (budget in budgets) {
+                    budgetDao.setBudget(budget)
+                }
+                for (localId in goalIdMap.values.toSet()) recomputeGoal(localId)
+            }
+        }
+
+        if (replace) {
             preferencesManager.initialDailyBalance = initialDaily
             preferencesManager.initialSavingsBalance = initialSavings
             preferencesManager.allowNegativeBalance = allowNegative
             preferencesManager.isSetupCompleted = true
-
-            if (categories.isNotEmpty()) {
-                categoryDao.insertCategories(categories)
-            } else {
-                categoryDao.insertCategories(AppDatabase.DEFAULT_EXPENSE_CATEGORIES + AppDatabase.DEFAULT_INCOME_CATEGORIES)
-            }
-
-            for (goal in goals) {
-                savingsGoalDao.insertGoal(goal)
-            }
-            for (tx in transactions) {
-                transactionDao.insertTransaction(tx)
-            }
-            for (budget in budgets) {
-                budgetDao.setBudget(budget)
-            }
-        } else {
-            // Merge
-            val existingCategories = categoryDao.getAllCategories().map { it.name.lowercase() }.toSet()
-            val newCategories = categories.filter { it.name.lowercase() !in existingCategories }
-            if (newCategories.isNotEmpty()) {
-                categoryDao.insertCategories(newCategories)
-            }
-
-            for (goal in goals) {
-                savingsGoalDao.insertGoal(goal.copy(id = 0))
-            }
-            for (tx in transactions) {
-                transactionDao.insertTransaction(tx.copy(id = 0))
-            }
-            for (budget in budgets) {
-                budgetDao.setBudget(budget)
-            }
         }
     }
 }

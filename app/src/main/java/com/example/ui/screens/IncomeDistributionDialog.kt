@@ -26,7 +26,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.ledger.LedgerCalculator
 import com.example.data.model.IncomeSourceType
+import com.example.data.model.TransactionEntity
 import com.example.ui.components.CurrencyInputField
 import com.example.ui.theme.*
 import com.example.util.Formatters
@@ -36,6 +38,8 @@ import com.example.util.Formatters
 fun IncomeDistributionDialog(
     currentDailyBalance: Long,
     currentSavingsBalance: Long,
+    /** Diisi saat mengedit pemasukan yang sudah ada: form terisi otomatis dari transaksi ini. */
+    editingTransaction: TransactionEntity? = null,
     onDismiss: () -> Unit,
     onConfirm: (
         totalAmount: Long,
@@ -48,14 +52,24 @@ fun IncomeDistributionDialog(
         time: String
     ) -> Unit
 ) {
-    var selectedSource by remember { mutableStateOf(IncomeSourceType.IBU) }
-    var providerNameInput by remember { mutableStateOf("") }
-    var totalAmountInput by remember { mutableStateOf("") }
-    var dailyAmountInput by remember { mutableStateOf("") }
-    var savingsAmountInput by remember { mutableStateOf("") }
-    var descriptionInput by remember { mutableStateOf("") }
-    var dateInput by remember { mutableStateOf(Formatters.getTodayDate()) }
-    var timeInput by remember { mutableStateOf(Formatters.getCurrentTime()) }
+    val editing = editingTransaction
+    var selectedSource by remember {
+        mutableStateOf(
+            editing?.incomeSource?.let { src -> IncomeSourceType.entries.firstOrNull { it.name == src } }
+                ?: IncomeSourceType.IBU
+        )
+    }
+    var providerNameInput by remember { mutableStateOf(editing?.providerName ?: "") }
+    var totalAmountInput by remember { mutableStateOf(editing?.amount?.toString() ?: "") }
+    var dailyAmountInput by remember { mutableStateOf(editing?.let { LedgerCalculator.dailyPortion(it).toString() } ?: "") }
+    var savingsAmountInput by remember { mutableStateOf(editing?.let { LedgerCalculator.savingsPortion(it).toString() } ?: "") }
+    var descriptionInput by remember { mutableStateOf(editing?.description ?: "") }
+    var dateInput by remember { mutableStateOf(editing?.date ?: Formatters.getTodayDate()) }
+    var timeInput by remember { mutableStateOf(editing?.time?.ifBlank { null } ?: Formatters.getCurrentTime()) }
+
+    // Saat mengedit, proyeksi dihitung dari saldo TANPA pemasukan lama, agar tidak terhitung dua kali.
+    val baseDaily = currentDailyBalance - (editing?.let { LedgerCalculator.dailyDelta(it) } ?: 0L)
+    val baseSavings = currentSavingsBalance - (editing?.let { LedgerCalculator.savingsDelta(it) } ?: 0L)
     var validationError by remember { mutableStateOf<String?>(null) }
 
     val totalAmount = Formatters.parseAmount(totalAmountInput)
@@ -128,7 +142,7 @@ fun IncomeDistributionDialog(
                         Text(text = "💰", fontSize = 24.sp)
                         Column {
                             Text(
-                                text = "Distribusi Uang Masuk",
+                                text = if (editing != null) "Edit Uang Masuk" else "Distribusi Uang Masuk",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold
                             )
@@ -380,7 +394,7 @@ fun IncomeDistributionDialog(
                                 ) {
                                     Text("💰 Saldo Sehari-hari:", style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        text = "${Formatters.formatRupiah(currentDailyBalance)} → ${Formatters.formatRupiah(currentDailyBalance + dailyAmount)} (+${Formatters.formatRupiah(dailyAmount)})",
+                                        text = "${Formatters.formatRupiah(currentDailyBalance)} → ${Formatters.formatRupiah(baseDaily + dailyAmount)} (+${Formatters.formatRupiah(dailyAmount)})",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Bold,
                                         color = EmeraldGreen
@@ -392,7 +406,7 @@ fun IncomeDistributionDialog(
                                 ) {
                                     Text("🏦 Saldo Tabungan:", style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        text = "${Formatters.formatRupiah(currentSavingsBalance)} → ${Formatters.formatRupiah(currentSavingsBalance + savingsAmount)} (+${Formatters.formatRupiah(savingsAmount)})",
+                                        text = "${Formatters.formatRupiah(currentSavingsBalance)} → ${Formatters.formatRupiah(baseSavings + savingsAmount)} (+${Formatters.formatRupiah(savingsAmount)})",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Bold,
                                         color = SaveBlue
@@ -405,7 +419,7 @@ fun IncomeDistributionDialog(
                                 ) {
                                     Text("💵 Total Uang:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                                     Text(
-                                        text = Formatters.formatRupiah(currentDailyBalance + currentSavingsBalance + totalAmount),
+                                        text = Formatters.formatRupiah(baseDaily + baseSavings + totalAmount),
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.primary
@@ -621,7 +635,7 @@ fun IncomeDistributionDialog(
                     ) {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Simpan Uang Masuk")
+                        Text(if (editing != null) "Simpan Perubahan" else "Simpan Uang Masuk")
                     }
                 }
             }

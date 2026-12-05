@@ -64,6 +64,8 @@ fun MainScreen(
     var editingTransaction by remember { mutableStateOf<TransactionEntity?>(null) }
     var showQuickWeeklyIncomeDialog by remember { mutableStateOf(false) }
     var showIncomeDistributionDialog by remember { mutableStateOf(false) }
+    // Pemasukan (Ibu/Nenek/Keluarga) yang sedang diedit lewat dialog pembagian
+    var editingIncomeTransaction by remember { mutableStateOf<TransactionEntity?>(null) }
 
     var showGoalFormDialog by remember { mutableStateOf(false) }
     var editingGoal by remember { mutableStateOf<SavingsGoalEntity?>(null) }
@@ -433,9 +435,16 @@ fun MainScreen(
     }
 
     // Floating Goal Inspection Detail Dialog
-    inspectingGoal?.let { currentInspectedGoal ->
+    inspectingGoal?.let { inspected ->
+        // Selalu tampilkan versi terbaru target (progres berubah setelah alokasi dibatalkan)
+        val currentInspectedGoal = allGoals.find { it.id == inspected.id } ?: inspected
+        val goalAllocations by remember(inspected.id) {
+            viewModel.allocationsForGoal(inspected.id)
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
         GoalDetailDialog(
             goal = currentInspectedGoal,
+            allocations = goalAllocations,
+            onCancelAllocation = { allocation -> viewModel.deleteGoalAllocation(allocation) },
             onDismiss = { inspectingGoal = null },
             onEditGoal = {
                 editingGoal = currentInspectedGoal
@@ -461,7 +470,11 @@ fun MainScreen(
         IncomeDistributionDialog(
             currentDailyBalance = balanceState.dailyBalance,
             currentSavingsBalance = balanceState.savingsBalance,
-            onDismiss = { showIncomeDistributionDialog = false },
+            editingTransaction = editingIncomeTransaction,
+            onDismiss = {
+                showIncomeDistributionDialog = false
+                editingIncomeTransaction = null
+            },
             onConfirm = { totalAmount, dailyAmount, savingsAmount, source, providerName, desc, date, time ->
                 viewModel.recordIncomeWithDistribution(
                     totalAmount = totalAmount,
@@ -472,8 +485,10 @@ fun MainScreen(
                     description = desc,
                     date = date,
                     time = time,
+                    editingTx = editingIncomeTransaction,
                     onSuccess = {
                         showIncomeDistributionDialog = false
+                        editingIncomeTransaction = null
                     },
                     onError = { err ->
                         viewModel.showMessage(err)
@@ -540,9 +555,21 @@ fun MainScreen(
             onDismiss = { inspectingTransaction = null },
             onEdit = {
                 inspectingTransaction = null
-                editingTransaction = currentTx
-                transactionDialogType = currentTx.type
-                showTransactionDialog = true
+                when {
+                    // Pembelian target tidak bisa diedit (hapus lalu catat ulang)
+                    currentTx.type == TransactionType.PURCHASE ->
+                        viewModel.showMessage("Pembelian target tidak bisa diedit. Hapus lalu catat ulang pembelian.")
+                    // Pemasukan dari Ibu/Nenek/Keluarga dibuka di dialog pembagian yang sudah terisi
+                    currentTx.type == TransactionType.INCOME && currentTx.incomeSource != null -> {
+                        editingIncomeTransaction = currentTx
+                        showIncomeDistributionDialog = true
+                    }
+                    else -> {
+                        editingTransaction = currentTx
+                        transactionDialogType = currentTx.type
+                        showTransactionDialog = true
+                    }
+                }
             },
             onDelete = {
                 inspectingTransaction = null

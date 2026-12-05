@@ -63,7 +63,9 @@ class ExampleRobolectricTest {
             savingsGoalDao = db.savingsGoalDao(),
             categoryDao = db.categoryDao(),
             budgetDao = db.budgetDao(),
-            preferencesManager = prefsManager
+            preferencesManager = prefsManager,
+            goalAllocationDao = db.goalAllocationDao(),
+            database = db
         )
 
         // 1. Initial balance check

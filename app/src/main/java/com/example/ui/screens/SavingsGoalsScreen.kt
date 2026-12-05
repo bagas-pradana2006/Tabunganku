@@ -23,6 +23,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.example.data.model.GoalAllocationEntity
+import com.example.data.model.SOURCE_DAILY
 import com.example.data.model.SavingsGoalEntity
 import com.example.data.model.TransactionType
 import com.example.ui.components.CurrencyInputField
@@ -298,8 +300,14 @@ fun GoalDetailDialog(
     onToggleArchive: () -> Unit,
     onDeleteGoal: () -> Unit,
     onAddFunds: () -> Unit,
-    onPurchaseItem: () -> Unit
+    onPurchaseItem: () -> Unit,
+    /** Riwayat alokasi dana target ini (terbaru dulu). */
+    allocations: List<GoalAllocationEntity> = emptyList(),
+    /** Batalkan alokasi penanda (yang tidak berasal dari transaksi). */
+    onCancelAllocation: (GoalAllocationEntity) -> Unit = {}
 ) {
+    var pendingCancel by remember { mutableStateOf<GoalAllocationEntity?>(null) }
+    var confirmDeleteGoal by remember { mutableStateOf(false) }
     val progress = if (goal.targetAmount > 0) {
         (goal.currentAmount.toFloat() / goal.targetAmount.toFloat()).coerceIn(0f, 1f)
     } else 0f
@@ -454,6 +462,53 @@ fun GoalDetailDialog(
                     )
                 }
 
+                // Riwayat Alokasi Dana (5 terbaru)
+                if (allocations.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        text = "Riwayat Dana Target",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    allocations.take(5).forEach { a ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = (if (a.amount >= 0) "+" else "−") + Formatters.formatRupiah(kotlin.math.abs(a.amount)),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (a.amount >= 0) SaveBlue else MaterialTheme.colorScheme.error
+                                )
+                                Text(
+                                    text = Formatters.formatIndoShortDate(a.date) + " · " +
+                                        (if (a.source == SOURCE_DAILY) "💰 di Sehari-hari" else "🏦 di Tabungan") +
+                                        (if (a.transactionId != null) " · dari transaksi" else ""),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (a.transactionId == null && !isPurchased) {
+                                TextButton(onClick = { pendingCancel = a }) {
+                                    Text("Batalkan", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                    if (allocations.size > 5) {
+                        Text(
+                            text = "dan ${allocations.size - 5} catatan lainnya",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                }
+
                 if (!isPurchased) {
                     Spacer(modifier = Modifier.height(20.dp))
 
@@ -515,10 +570,7 @@ fun GoalDetailDialog(
                     }
 
                     TextButton(
-                        onClick = {
-                            onDismiss()
-                            onDeleteGoal()
-                        },
+                        onClick = { confirmDeleteGoal = true },
                         colors = ButtonDefaults.textButtonColors(contentColor = ExpenseRed)
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -528,6 +580,48 @@ fun GoalDetailDialog(
                 }
             }
         }
+    }
+
+    if (confirmDeleteGoal) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteGoal = false },
+            title = { Text("Hapus target ini?") },
+            text = {
+                Text("Target '${goal.name}' dan riwayat dananya akan dihapus. Saldo tidak berubah, dan transaksi Menabung yang pernah dicatat tetap ada di riwayat transaksi.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteGoal = false
+                        onDismiss()
+                        onDeleteGoal()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = ExpenseRed)
+                ) { Text("Hapus") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteGoal = false }) { Text("Batal") }
+            }
+        )
+    }
+
+    pendingCancel?.let { a ->
+        AlertDialog(
+            onDismissRequest = { pendingCancel = null },
+            title = { Text("Batalkan alokasi?") },
+            text = {
+                Text("Progres target berkurang ${Formatters.formatRupiah(kotlin.math.abs(a.amount))}. Saldo kamu tidak berubah karena alokasi ini hanya penanda.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingCancel = null
+                    onCancelAllocation(a)
+                }) { Text("Batalkan Alokasi") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCancel = null }) { Text("Tutup") }
+            }
+        )
     }
 }
 

@@ -278,24 +278,36 @@ fun TransactionDetailDialog(
                     }
                 }
 
+                // Pembelian target tidak bisa diedit: hanya bisa dihapus lalu dicatat ulang.
+                val isPurchase = transaction.type == TransactionType.PURCHASE
+                if (isPurchase) {
+                    Text(
+                        text = "Pembelian target tidak bisa diedit. Hapus transaksi ini untuk mengembalikan saldo dan status target, lalu catat ulang pembeliannya.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
                 // Action Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            onDismiss()
-                            onEdit()
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("btn_edit_from_detail")
-                    ) {
-                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Edit")
+                    if (!isPurchase) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onEdit()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("btn_edit_from_detail")
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Edit")
+                        }
                     }
 
                     Button(

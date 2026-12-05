@@ -253,7 +253,7 @@ fun TransactionsScreen(
                 ) {
                     groupedTransactions.forEach { (dateStr, dateTxs) ->
                         item(key = "header_$dateStr") {
-                            val dayTotalExpense = dateTxs.filter { it.type == TransactionType.EXPENSE }.sumOf { it.amount }
+                            val dayTotalExpense = dateTxs.filter { it.type == TransactionType.EXPENSE || it.type == TransactionType.PURCHASE }.sumOf { it.amount }
                             val dayTotalIncome = dateTxs.filter { it.type == TransactionType.INCOME }.sumOf { it.amount }
 
                             Row(

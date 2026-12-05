@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.export.BackupData
 import com.example.data.export.DataBackupManager
+import com.example.data.export.InvalidBackupException
+import com.example.data.ledger.LedgerCalculator
 import com.example.data.local.AppDatabase
 import com.example.data.local.PreferencesManager
 import com.example.data.model.*
@@ -13,6 +15,7 @@ import com.example.data.repository.FinanceRepository
 import com.example.util.Formatters
 import com.example.util.NotificationHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -80,8 +83,19 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         savingsGoalDao = database.savingsGoalDao(),
         categoryDao = database.categoryDao(),
         budgetDao = database.budgetDao(),
-        preferencesManager = preferencesManager
+        preferencesManager = preferencesManager,
+        goalAllocationDao = database.goalAllocationDao(),
+        database = database
     )
+
+    /** Tanggal hari ini yang diperbarui sendiri, supaya ringkasan harian/mingguan berganti tepat waktu
+     *  walau aplikasi tetap terbuka melewati tengah malam. */
+    private val todayFlow: Flow<String> = flow {
+        while (true) {
+            emit(Formatters.getTodayDate())
+            delay(30_000L)
+        }
+    }.distinctUntilChanged()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -165,8 +179,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     // Today's summary
-    val todaySummary: StateFlow<TodaySummary> = allTransactions.map { txList ->
-        val today = Formatters.getTodayDate()
+    val todaySummary: StateFlow<TodaySummary> = combine(allTransactions, todayFlow) { txList, today ->
         val todayTxs = txList.filter { it.date == today }
         var inc = 0L
         var exp = 0L
@@ -239,89 +252,38 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // Current Week Summary (Sunday to Saturday cycle with carry-over "Sisa dari Minggu Lalu")
     val currentWeekSummary: StateFlow<CurrentWeekSummary> = combine(
         allTransactions,
-        repository.initialDailyBalanceFlow
-    ) { txList, initialDaily ->
-        val today = Formatters.getTodayDate()
-        val weekStart = Formatters.getCurrentWeekStart()
-        val weekEnd = Formatters.getCurrentWeekEnd()
-
-        var prevDailyIncome = 0L
-        var prevDailyExpense = 0L
-        var prevSaveTransfers = 0L
-        var prevWithdrawTransfers = 0L
-
-        var currentWeekDailyIncome = 0L
-        var currentWeekDailyExpense = 0L
-        var currentWeekSaveTransfers = 0L
-        var currentWeekWithdrawTransfers = 0L
-        val weeklyIncomeTxs = mutableListOf<TransactionEntity>()
-        val weeklyExpenseTxs = mutableListOf<TransactionEntity>()
-
-        for (tx in txList) {
-            if (tx.date < weekStart) {
-                // Transactions prior to the start of current week
-                when (tx.type) {
-                    TransactionType.INCOME -> {
-                        val daily = if (tx.dailyAmount > 0 || tx.savingsAmount > 0) tx.dailyAmount else tx.amount
-                        prevDailyIncome += daily
-                    }
-                    TransactionType.EXPENSE, TransactionType.PURCHASE -> {
-                        val daily = if (tx.dailyAmount > 0 || tx.savingsAmount > 0) tx.dailyAmount else tx.amount
-                        prevDailyExpense += daily
-                    }
-                    TransactionType.SAVE -> {
-                        prevSaveTransfers += tx.amount
-                    }
-                    TransactionType.WITHDRAW -> {
-                        prevWithdrawTransfers += tx.amount
-                    }
-                }
-            } else if (tx.date <= weekEnd) {
-                // Transactions within the current week (Sunday to Saturday)
-                when (tx.type) {
-                    TransactionType.INCOME -> {
-                        val daily = if (tx.dailyAmount > 0 || tx.savingsAmount > 0) tx.dailyAmount else tx.amount
-                        currentWeekDailyIncome += daily
-                        weeklyIncomeTxs.add(tx)
-                    }
-                    TransactionType.EXPENSE, TransactionType.PURCHASE -> {
-                        val daily = if (tx.dailyAmount > 0 || tx.savingsAmount > 0) tx.dailyAmount else tx.amount
-                        currentWeekDailyExpense += daily
-                        weeklyExpenseTxs.add(tx)
-                    }
-                    TransactionType.SAVE -> {
-                        currentWeekSaveTransfers += tx.amount
-                    }
-                    TransactionType.WITHDRAW -> {
-                        currentWeekWithdrawTransfers += tx.amount
-                    }
-                }
-            }
-        }
-
-        val sisaMingguLalu = initialDaily + prevDailyIncome - prevDailyExpense - prevSaveTransfers + prevWithdrawTransfers
-        val danaMingguIni = sisaMingguLalu + currentWeekDailyIncome
-        val remainingThisWeek = danaMingguIni - currentWeekDailyExpense - currentWeekSaveTransfers + currentWeekWithdrawTransfers
+        repository.initialDailyBalanceFlow,
+        todayFlow
+    ) { txList, initialDaily, today ->
+        val weekStart = Formatters.getWeekStartForDate(today)
+        val weekEnd = Formatters.getWeekEndForDate(today)
+        val week = LedgerCalculator.computeWeek(txList, initialDaily, weekStart, weekEnd)
+        val inWeek = txList.filter { it.date >= weekStart && it.date <= weekEnd }
 
         CurrentWeekSummary(
             weekStartDate = weekStart,
             weekEndDate = weekEnd,
             weekDateRange = Formatters.formatWeekLabel(today),
-            previousWeekRemaining = sisaMingguLalu,
-            weekIncome = currentWeekDailyIncome,
-            weekExpense = currentWeekDailyExpense,
-            weekSaved = currentWeekSaveTransfers,
-            weekWithdrawn = currentWeekWithdrawTransfers,
-            totalAvailableThisWeek = danaMingguIni,
-            remainingThisWeek = remainingThisWeek,
-            weeklyIncomeTransactions = weeklyIncomeTxs,
-            weeklyExpenseTransactions = weeklyExpenseTxs
+            previousWeekRemaining = week.previousWeekRemaining,
+            weekIncome = week.weekIncome,
+            weekExpense = week.weekExpense,
+            weekSaved = week.weekSaved,
+            weekWithdrawn = week.weekWithdrawn,
+            totalAvailableThisWeek = week.totalAvailableThisWeek,
+            remainingThisWeek = week.remainingThisWeek,
+            weeklyIncomeTransactions = inWeek.filter { it.type == TransactionType.INCOME },
+            weeklyExpenseTransactions = inWeek.filter {
+                it.type == TransactionType.EXPENSE || it.type == TransactionType.PURCHASE
+            }
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CurrentWeekSummary())
 
     // Category Expense Breakdown for Selected Month
     val categoryBreakdown: StateFlow<List<CategoryExpenseBreakdown>> = combine(allTransactions, _selectedMonth) { txList, month ->
-        val monthTxs = txList.filter { it.date.startsWith(month) && it.type == TransactionType.EXPENSE }
+        // Pembelian target ikut dihitung, supaya total sama dengan Ringkasan Bulanan.
+        val monthTxs = txList.filter {
+            it.date.startsWith(month) && (it.type == TransactionType.EXPENSE || it.type == TransactionType.PURCHASE)
+        }
         val totalExp = monthTxs.sumOf { it.amount }
         if (totalExp == 0L) return@combine emptyList()
 
@@ -341,7 +303,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     // Daily spending chart data for Selected Month
     val dailySpendingList: StateFlow<List<DailySpending>> = combine(allTransactions, _selectedMonth) { txList, month ->
-        val monthTxs = txList.filter { it.date.startsWith(month) && it.type == TransactionType.EXPENSE }
+        val monthTxs = txList.filter {
+            it.date.startsWith(month) && (it.type == TransactionType.EXPENSE || it.type == TransactionType.PURCHASE)
+        }
         val groupedByDate = monthTxs.groupBy { it.date }
         groupedByDate.map { (dateStr, txs) ->
             DailySpending(
@@ -536,6 +500,19 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        // Pembelian target tidak bisa diedit: hapus lalu catat ulang.
+        if (editingTx != null && editingTx.type == TransactionType.PURCHASE) {
+            onError("Pembelian target tidak bisa diedit. Hapus transaksinya lalu catat ulang pembelian.")
+            return
+        }
+        // Pemasukan dengan pembagian saldo harus diedit lewat dialog pembagian agar porsinya ikut berubah.
+        if (editingTx != null && LedgerCalculator.hasSplit(editingTx) &&
+            (type != editingTx.type || amount != editingTx.amount)
+        ) {
+            onError("Ubah nominal pemasukan ini lewat dialog pembagian pemasukan.")
+            return
+        }
+
         val currentDaily = balanceState.value.dailyBalance
         val currentSavings = balanceState.value.savingsBalance
 
@@ -593,10 +570,13 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
 
         viewModelScope.launch(Dispatchers.IO) {
+            val keepSplit = editingTx != null && LedgerCalculator.hasSplit(editingTx)
             val newTx = TransactionEntity(
                 id = editingTx?.id ?: 0L,
                 type = type,
                 amount = amount,
+                // Kategori berganti -> categoryId dicari ulang di repository.
+                categoryId = if (editingTx != null && editingTx.categoryName == categoryName && editingTx.type == type) editingTx.categoryId else null,
                 categoryName = categoryName,
                 categoryIcon = categoryIcon,
                 description = description.trim(),
@@ -604,6 +584,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 time = time.ifBlank { Formatters.getCurrentTime() },
                 savingsGoalId = savingsGoalId,
                 savingsGoalName = savingsGoalName,
+                // Pertahankan data khusus yang tidak ada di form biasa (pembagian saldo & sumber pemasukan).
+                dailyAmount = if (keepSplit) editingTx!!.dailyAmount else 0L,
+                savingsAmount = if (keepSplit) editingTx!!.savingsAmount else 0L,
+                incomeSource = if (type == TransactionType.INCOME) editingTx?.incomeSource else null,
+                providerName = if (type == TransactionType.INCOME) editingTx?.providerName else null,
                 createdAt = editingTx?.createdAt ?: System.currentTimeMillis(),
                 updatedAt = System.currentTimeMillis()
             )
@@ -618,7 +603,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
             // Check notification triggers
             if (type == TransactionType.EXPENSE || type == TransactionType.SAVE) {
-                val updatedBalance = if (type == TransactionType.EXPENSE) currentDaily - amount else currentDaily - amount
+                // Saldo setelah perubahan = saldo sekarang - efek transaksi lama + efek transaksi baru
+                val oldEffect = editingTx?.let { LedgerCalculator.dailyDelta(it) } ?: 0L
+                val updatedBalance = currentDaily - oldEffect + LedgerCalculator.dailyDelta(newTx)
                 if (_lowBalanceAlertEnabled.value && updatedBalance <= _lowBalanceThreshold.value) {
                     NotificationHelper.sendLowBalanceAlert(app, updatedBalance, _lowBalanceThreshold.value)
                 }
@@ -626,8 +613,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 // Check monthly budget alert
                 val currBudget = currentMonthBudget.value
                 if (_budgetAlertEnabled.value && currBudget != null && currBudget.budgetAmount > 0) {
-                    val updatedMonthlyExp = monthlySummary.value.totalExpense + if (editingTx == null) amount else (amount - editingTx.amount)
-                    if (updatedMonthlyExp >= (currBudget.budgetAmount * 0.8)) {
+                    val oldCounted = if (editingTx != null && editingTx.type == TransactionType.EXPENSE &&
+                        editingTx.date.startsWith(_selectedMonth.value)
+                    ) editingTx.amount else 0L
+                    val newCounted = if (type == TransactionType.EXPENSE && date.startsWith(_selectedMonth.value)) amount else 0L
+                    val updatedMonthlyExp = monthlySummary.value.totalExpense - oldCounted + newCounted
+                    if (type == TransactionType.EXPENSE && updatedMonthlyExp >= (currBudget.budgetAmount * 0.8)) {
                         NotificationHelper.sendBudgetAlert(app, "Bulan Ini", updatedMonthlyExp, currBudget.budgetAmount)
                     }
                 }
@@ -726,19 +717,22 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         val currDaily = balanceState.value.dailyBalance
         val currSavings = balanceState.value.savingsBalance
 
-        if (sourceTag == "DAILY" && performRealTransfer && currDaily < amount) {
-            onError("Saldo Sehari-hari tidak mencukupi untuk transfer ke tabungan.")
+        if (sourceTag == SOURCE_DAILY && currDaily < amount) {
+            onError(
+                if (performRealTransfer) "Saldo Sehari-hari tidak mencukupi untuk transfer ke tabungan."
+                else "Saldo Sehari-hari hanya ${Formatters.formatRupiah(currDaily)}."
+            )
             return
         }
-        if (sourceTag == "SAVINGS" && currSavings < amount) {
-            // Informational warning check: if assigning more than unallocated savings
+        if (sourceTag == SOURCE_SAVINGS) {
+            // Dana tabungan yang belum dialokasikan ke target lain
             val unallocated = balanceState.value.unallocatedSavings
             if (unallocated < amount) {
-                // They can still allocate if they have savings, but let's inform if total savings is less
-                if (currSavings < amount) {
-                    onError("Saldo Tabungan tidak mencukupi.")
-                    return
-                }
+                onError(
+                    if (currSavings < amount) "Saldo Tabungan tidak mencukupi."
+                    else "Tabungan yang belum dialokasikan hanya ${Formatters.formatRupiah(unallocated)}."
+                )
+                return
             }
         }
 
@@ -754,6 +748,19 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val sourceText = if (sourceTag == "DAILY") "Saldo Sehari-hari" else "Saldo Tabungan"
             showMessage("Berhasil menambahkan ${Formatters.formatRupiah(amount)} ke target '${goal.name}' (dari $sourceText).")
             onSuccess()
+        }
+    }
+
+    fun allocationsForGoal(goalId: Long): Flow<List<GoalAllocationEntity>> =
+        repository.getAllocationsForGoal(goalId)
+
+    fun deleteGoalAllocation(allocation: GoalAllocationEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = repository.deleteGoalAllocation(allocation)
+            showMessage(
+                if (ok) "Alokasi ${Formatters.formatRupiah(allocation.amount)} dibatalkan."
+                else "Alokasi ini berasal dari transaksi. Hapus transaksinya di halaman Transaksi."
+            )
         }
     }
 
@@ -814,12 +821,34 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         description: String = "",
         date: String = Formatters.getTodayDate(),
         time: String = Formatters.getCurrentTime(),
+        editingTx: TransactionEntity? = null,
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
         if (totalAmount <= 0) {
             onError("Nominal harus lebih dari 0.")
             return
+        }
+        if (dailyAmount < 0 || savingsAmount < 0) {
+            onError("Pembagian saldo tidak boleh negatif.")
+            return
+        }
+        if (source == IncomeSourceType.NENEK && dailyAmount > 0) {
+            onError("Uang dari Nenek harus 100% masuk ke Saldo Tabungan.")
+            return
+        }
+        if (editingTx != null) {
+            // Mengurangi pemasukan lama tidak boleh membuat saldo minus.
+            val newDaily = balanceState.value.dailyBalance - LedgerCalculator.dailyDelta(editingTx) + dailyAmount
+            val newSavings = balanceState.value.savingsBalance - LedgerCalculator.savingsDelta(editingTx) + savingsAmount
+            if (newDaily < 0 && !allowNegativeBalance.value) {
+                onError("Perubahan ini membuat Saldo Sehari-hari minus (${Formatters.formatRupiah(newDaily)}).")
+                return
+            }
+            if (newSavings < 0) {
+                onError("Perubahan ini membuat Saldo Tabungan minus (${Formatters.formatRupiah(newSavings)}).")
+                return
+            }
         }
         if (dailyAmount + savingsAmount != totalAmount) {
             onError("Jumlah pembagian (${Formatters.formatRupiah(dailyAmount + savingsAmount)}) tidak sesuai dengan total uang masuk (${Formatters.formatRupiah(totalAmount)}).")
@@ -835,7 +864,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 providerName = providerName,
                 description = description,
                 date = date,
-                time = time
+                time = time,
+                existing = editingTx
             )
             val sourceLabel = when (source) {
                 IncomeSourceType.IBU -> "dari Ibu"
@@ -843,7 +873,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 IncomeSourceType.KELUARGA_LAIN -> if (!providerName.isNullOrBlank()) "dari $providerName" else "dari Keluarga"
                 IncomeSourceType.LAINNYA -> "Pemasukan"
             }
-            showMessage("+ ${Formatters.formatRupiah(totalAmount)} ($sourceLabel) berhasil dicatat & dialokasikan.")
+            showMessage(
+                if (editingTx != null) "Pemasukan $sourceLabel berhasil diperbarui."
+                else "+ ${Formatters.formatRupiah(totalAmount)} ($sourceLabel) berhasil dicatat & dialokasikan."
+            )
             onSuccess()
         }
     }
@@ -874,8 +907,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    suspend fun getTransactionCountForCategory(categoryName: String): Int {
-        return repository.countTransactionsByCategory(categoryName)
+    suspend fun getTransactionCountForCategory(category: CategoryEntity): Int {
+        return repository.countTransactionsByCategory(category)
     }
 
     fun deleteCategory(
@@ -910,12 +943,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         val goals = repository.getAllGoalsList()
         val cats = repository.getAllCategoriesList()
         val budgets = repository.getAllBudgetsList()
+        val allocations = repository.getAllAllocationsList()
 
         return DataBackupManager.exportToJson(
             transactions = txs,
             goals = goals,
             categories = cats,
             budgets = budgets,
+            allocations = allocations,
             initialDailyBalance = preferencesManager.initialDailyBalance,
             initialSavingsBalance = preferencesManager.initialSavingsBalance,
             allowNegativeBalance = preferencesManager.allowNegativeBalance
@@ -925,25 +960,32 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun restoreBackup(jsonString: String, replace: Boolean, onSuccess: () -> Unit, onError: (String) -> Unit) {
         val parseResult = DataBackupManager.parseJson(jsonString)
         if (parseResult.isFailure) {
-            onError("File backup tidak valid.")
+            val reason = (parseResult.exceptionOrNull() as? InvalidBackupException)?.message
+            onError(if (reason != null) "File backup tidak valid: $reason." else "File backup tidak valid.")
             return
         }
 
         val data = parseResult.getOrThrow()
         viewModelScope.launch(Dispatchers.IO) {
-            repository.restoreAllData(
-                transactions = data.transactions,
-                goals = data.savingsGoals,
-                categories = data.categories,
-                budgets = data.budgets,
-                initialDaily = data.initialDailyBalance,
-                initialSavings = data.initialSavingsBalance,
-                allowNegative = data.allowNegativeBalance,
-                replace = replace
-            )
-            _allowNegativeBalance.value = data.allowNegativeBalance
-            showMessage(if (replace) "Data berhasil diganti dari backup." else "Data berhasil digabungkan.")
-            onSuccess()
+            try {
+                repository.restoreAllData(
+                    transactions = data.transactions,
+                    goals = data.savingsGoals,
+                    categories = data.categories,
+                    budgets = data.budgets,
+                    allocations = data.goalAllocations,
+                    initialDaily = data.initialDailyBalance,
+                    initialSavings = data.initialSavingsBalance,
+                    allowNegative = data.allowNegativeBalance,
+                    replace = replace
+                )
+                if (replace) _allowNegativeBalance.value = data.allowNegativeBalance
+                showMessage(if (replace) "Data berhasil diganti dari backup." else "Data berhasil digabungkan.")
+                onSuccess()
+            } catch (e: Exception) {
+                // Restore berjalan dalam satu transaksi database: jika gagal, data lama tetap utuh.
+                onError("Gagal memulihkan backup, data lama tidak diubah. (${e.localizedMessage ?: "kesalahan tidak dikenal"})")
+            }
         }
     }
 
@@ -967,7 +1009,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     name = "Beli SSD 2TB",
                     icon = "💾",
                     targetAmount = 1500000L,
-                    currentAmount = 800000L,
+                    currentAmount = 0L,
                     targetDate = "2026-12-31",
                     description = "Upgrade storage laptop"
                 )
@@ -978,7 +1020,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     name = "Laptop Baru",
                     icon = "💻",
                     targetAmount = 15000000L,
-                    currentAmount = 5000000L,
+                    currentAmount = 0L,
                     targetDate = "2027-06-30",
                     description = "Untuk kerja dan coding"
                 )
@@ -989,7 +1031,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     name = "Headset ANC",
                     icon = "🎧",
                     targetAmount = 750000L,
-                    currentAmount = 250000L,
+                    currentAmount = 0L,
                     targetDate = "2026-10-31",
                     description = "Untuk fokus belajar"
                 )
@@ -997,6 +1039,18 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
             val today = Formatters.getTodayDate()
             val currMonth = Formatters.getCurrentYearMonth()
+
+            // Progres contoh dicatat sebagai alokasi (sumber kebenaran progres), bukan langsung di currentAmount.
+            for ((goalId, progress) in listOf(ssdGoalId to 800000L, laptopGoalId to 5000000L, headsetGoalId to 250000L)) {
+                repository.addGoalProgress(
+                    goalId = goalId,
+                    additionalProgress = progress,
+                    sourceTag = SOURCE_SAVINGS,
+                    performRealTransfer = false,
+                    date = "$currMonth-01",
+                    time = "08:00"
+                )
+            }
 
             // Set Monthly Budget
             repository.setBudget(currMonth, 2000000L)
